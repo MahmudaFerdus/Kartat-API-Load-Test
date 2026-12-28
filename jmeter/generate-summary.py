@@ -196,6 +196,72 @@ def ensure_dashboard(results_dir, jtl_file, stats_json):
         except Exception:
             pass
 
+def analyze_errors_from_jtl(jtl_file):
+    """Extract exact error breakdown and first-failure breaking point from results.jtl."""
+    result = {
+        "error_breakdown": [],
+        "first_error_threads": None,
+        "first_error_sec": None,
+        "first_error_detail": None,
+        "max_threads": 0,
+        "total_http_errors": 0,
+    }
+    if not os.path.isfile(jtl_file):
+        return result
+
+    counts = {}
+    first_ts = None
+    first_err_ts = None
+
+    try:
+        with open(jtl_file, 'r', encoding='utf-8', errors='replace') as f:
+            reader = csv.DictReader(f)
+            for row in reader:
+                label = (row.get('label') or '').strip()
+                # Skip composite TransactionController summary rows to avoid double-counting
+                if label.startswith('purchase ') and ('validate' not in label and 'execute' not in label):
+                    continue
+                try:
+                    ts = int(row.get('timeStamp') or 0)
+                except ValueError:
+                    continue
+                if ts > 0 and (first_ts is None or ts < first_ts):
+                    first_ts = ts
+                try:
+                    thr = int(row.get('allThreads') or 0)
+                    if thr > result["max_threads"]:
+                        result["max_threads"] = thr
+                except ValueError:
+                    thr = 0
+
+                ok = (row.get('success') or '').strip().lower() == 'true'
+                if not ok:
+                    result["total_http_errors"] += 1
+                    code = (row.get('responseCode') or 'UNKNOWN').strip()
+                    msg = (row.get('responseMessage') or '').strip()
+                    fail = (row.get('failureMessage') or '').strip()
+                    # Normalize verbose JMeter non-HTTP prefixes
+                    code_short = code.replace('Non HTTP response code: ', '')
+                    msg_short = msg.replace('Non HTTP response message: ', '')
+                    detail = f"{code_short}: {msg_short}" if msg_short else code_short
+                    if fail and fail not in detail:
+                        detail = f"{detail} ({fail})"
+                    counts[detail] = counts.get(detail, 0) + 1
+
+                    if first_err_ts is None or ts < first_err_ts:
+                        first_err_ts = ts
+                        result["first_error_threads"] = thr
+                        result["first_error_detail"] = detail
+    except Exception:
+        return result
+
+    if first_ts is not None and first_err_ts is not None:
+        result["first_error_sec"] = max(0.0, (first_err_ts - first_ts) / 1000.0)
+
+    result["error_breakdown"] = sorted(counts.items(), key=lambda x: -x[1])
+    return result
+
+
 def generate_report(results_dir):
     stats_json = os.path.join(results_dir, 'dashboard', 'statistics.json')
     jtl_file = os.path.join(results_dir, 'results.jtl')
@@ -214,6 +280,12 @@ def generate_report(results_dir):
 
     total = stats.get('Total', {})
     findings = analyze_bottlenecks(stats)
+    err_info = analyze_errors_from_jtl(jtl_file)
+    if err_info["first_error_threads"] is not None:
+        findings.append(
+            f"💥 **Breaking Point Detected:** First failure occurred at **{err_info['first_error_threads']} active users** "
+            f"(+{err_info['first_error_sec']:.0f}s into test) — `{err_info['first_error_detail']}`."
+        )
     ts_now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
     # Build Markdown Content
@@ -244,6 +316,15 @@ def generate_report(results_dir):
     for f in findings:
         md.append(f"- {f}")
     md.append(f"")
+    if err_info["error_breakdown"]:
+        md.append(f"## Error Breakdown (HTTP Requests)")
+        md.append(f"")
+        md.append(f"| Error Type / Reason | Count | Share of Errors |")
+        md.append(f"| :--- | :---: | :---: |")
+        tot_err = max(1, err_info["total_http_errors"])
+        for detail, cnt in err_info["error_breakdown"]:
+            md.append(f"| `{detail}` | {format_num(cnt)} | {(cnt * 100.0 / tot_err):.1f}% |")
+        md.append(f"")
     md.append(f"## Transaction & Endpoint Breakdown")
     md.append(f"")
     md.append(f"| Transaction / Sampler | Samples | Error % | Avg Latency | P50 (Med) | P90 | P95 | P99 | Throughput |")
@@ -350,6 +431,30 @@ def generate_report(results_dir):
     html.append("      </ul>")
     html.append("    </div>")
 
+    if err_info["error_breakdown"]:
+        html.append("    <div class=\"section\">")
+        html.append("      <h2>Error Breakdown (HTTP Requests)</h2>")
+        html.append("      <table>")
+        html.append("        <thead>")
+        html.append("          <tr>")
+        html.append("            <th>Error Type / Reason</th>")
+        html.append("            <th class=\"num\">Count</th>")
+        html.append("            <th class=\"num\">Share</th>")
+        html.append("          </tr>")
+        html.append("        </thead>")
+        html.append("        <tbody>")
+        tot_err = max(1, err_info["total_http_errors"])
+        for detail, cnt in err_info["error_breakdown"]:
+            safe_detail = detail.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+            html.append("          <tr>")
+            html.append(f"            <td><code>{safe_detail}</code></td>")
+            html.append(f"            <td class=\"num\"><span class=\"badge badge-err\">{format_num(cnt)}</span></td>")
+            html.append(f"            <td class=\"num\">{(cnt * 100.0 / tot_err):.1f}%</td>")
+            html.append("          </tr>")
+        html.append("        </tbody>")
+        html.append("      </table>")
+        html.append("    </div>")
+
     html.append("    <div class=\"section\">")
     html.append("      <h2>Transaction & Endpoint Breakdown</h2>")
     html.append("      <table>")
@@ -424,6 +529,12 @@ def generate_report(results_dir):
     for f in findings:
         clean_f = f.replace("**", "").replace("`", "")
         print(f"  • {clean_f}")
+    if err_info["error_breakdown"]:
+        print("-" * 80)
+        print(" Error Breakdown (HTTP Requests):")
+        tot_err = max(1, err_info["total_http_errors"])
+        for detail, cnt in err_info["error_breakdown"]:
+            print(f"  • [{cnt}x | {(cnt * 100.0 / tot_err):.1f}%] {detail}")
     print("=" * 80)
     print(f" Summary Markdown Saved:   {summary_file}")
     print(f" Standalone HTML Report:   {html_file}")

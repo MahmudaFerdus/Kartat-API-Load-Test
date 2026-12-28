@@ -1,12 +1,17 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# Bottleneck & Capacity Test Runner for 2-Core / 4GB RAM Target Server
+# Bottleneck & Stress-to-Failure Test Runner
 # ==============================================================================
-# This script executes an open-loop concurrency ramp test (default 1 -> 60 users
-# over 5 minutes) to identify:
-#   1. Maximum Throughput (TPS saturation point)
-#   2. Latency Knee (where queueing begins and response time explodes)
-#   3. Failure Threshold (HTTP 502/504 / timeouts under peak load)
+# Overrides .env load settings with an aggressive unthrottled concurrency ramp
+# (default: 1 -> 150 concurrent users over 240s, then 60s peak hold = 300s total)
+# to force the server past saturation and reveal:
+#   1. Maximum Throughput (TPS saturation plateau)
+#   2. Latency Knee (where queueing explodes)
+#   3. Failure / Breaking Point (HTTP 500/502/504 or 30s timeouts)
+#
+# Credentials & BASE_URL are still loaded from .env.
+# Override any setting via CLI:
+#   ./run-bottleneck-test.sh -Jnum_threads=200 -Jramp_time=180 -Jduration=240
 # ==============================================================================
 set -euo pipefail
 cd "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -83,7 +88,26 @@ if [[ -n "${ENV_FILE}" ]]; then
   args+=(-q "${ENV_FILE}")
 fi
 
+# Stress-to-failure profile (overrides .env load settings; respects .env timeouts; CLI "$@" still wins)
+STRESS_THREADS="${STRESS_THREADS:-150}"
+STRESS_RAMP="${STRESS_RAMP:-240}"
+STRESS_DURATION="${STRESS_DURATION:-300}"
+
 args+=(
+  -JloadShape=open
+  -JLOAD_SHAPE=open
+  -JenablePurchaseThrottle=false
+  -JENABLE_PURCHASE_THROTTLE=false
+  -JtotalPurchases=0
+  -JTOTAL_PURCHASES=0
+  -Jnum_threads="${STRESS_THREADS}"
+  -JNUM_THREADS="${STRESS_THREADS}"
+  -Jramp_time="${STRESS_RAMP}"
+  -JRAMP_TIME="${STRESS_RAMP}"
+  -Jduration="${STRESS_DURATION}"
+  -JDURATION="${STRESS_DURATION}"
+  -JthreadGroupDuration="${STRESS_DURATION}"
+  -JTHREAD_GROUP_DURATION="${STRESS_DURATION}"
   -l "${out}/results.jtl"
   -j "${out}/jmeter.log"
   -e
@@ -91,10 +115,11 @@ args+=(
 )
 
 echo "=============================================================================="
-echo " Starting Bottleneck Stress Test"
-echo " Target Configuration: 2-Core CPU / 4GB RAM Server"
+echo " Starting Bottleneck Stress-to-Failure Test"
+echo " Profile:             1 -> ${STRESS_THREADS} users over ${STRESS_RAMP}s (total ${STRESS_DURATION}s)"
+echo " Throttle:            OFF (unthrottled max pressure)"
 echo " Results Directory:   ${out}"
-echo " Config File:         ${ENV_FILE:-None (using plan defaults)}"
+echo " Config File:         ${ENV_FILE:-None (using plan defaults)} (credentials/URL/timeouts)"
 echo "=============================================================================="
 echo "Tip: Run ./server-monitor.sh on the target server during this test to capture"
 echo "real-time CPU, RAM, and load average correlation."
